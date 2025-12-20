@@ -12,6 +12,5 @@ WORKDIR /app
 
 RUN chmod +x /app/bot.py
 
-ENTRYPOINT python3 ./bot.py
-
-#ENTRYPOINT echo "$TELEGRAM_BOT_API_ID"
+ENTRYPOINT python3 ./bot.py \
+             --download-folder /download 

@@ -64,6 +64,15 @@ Don't forget to source your `.env` file
 
 To get an up-to-date list of options run the script with the `-h` flag.
 
+## Running on docker
+```
+# First build the image
+docker build -t telegram-dl-bot /path/to/telegram-dl-bot
+
+# Then run it via compose (make sure to have the .env file next to the yaml)
+docker compose -f /path/to/telegram-dl-bot/docker_compose.yml up -d
+```
+
 ## Launch on boot
 
 1. Copy the `telegram-dl-bot.service` file to `/etc/systemd/system`
