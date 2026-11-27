@@ -80,12 +80,16 @@ Only the users listed in `TELEGRAM_BOT_ALLOWED_USERS` can use the bot; messages 
   - 🔁 retry a failed download, from where it stopped
   - ✖ cancel it and delete its `.part` file
   - ✏️ rename it (send the new name as the next message)
+  - 📁 choose its folder
   - ➖ / ➕ change how many downloads run at once (1 to 5)
 - Each file is downloaded with several connections at once (`TELEGRAM_BOT_SEGMENTS`, 4 by default).
 - Network errors and Telegram flood waits are retried automatically, continuing from where it stopped.
 - The queue is saved in `data/queue.json`: after a restart, downloads resume from their `.part` files.
 - Before starting a file it checks there is enough free disk space.
-- Commands: `/status` (show the downloads message again), `/space` (free disk space), `/history` (last downloads).
+- `/settings`: change the download folder with a folder picker (within `TELEGRAM_BOT_BROWSE_ROOT`), how many downloads run at once and connections per file. Settings are kept in `data/settings.json`.
+- The 📁 button of a download chooses the folder for that file only.
+- When a file is complete, Jellyfin and Plex (if configured) are told about it, so it shows up at once instead of at the next library scan. `*_PATH_MAP` translates the bot's paths into the media server's.
+- Commands: `/settings`, `/status` (show the downloads message again), `/space` (free disk space), `/history` (last downloads).
 
 ## Running the Bot
 

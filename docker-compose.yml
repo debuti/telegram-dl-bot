@@ -12,7 +12,18 @@ services:
       - TELEGRAM_BOT_ALLOWED_USERS=${TELEGRAM_BOT_ALLOWED_USERS}
       - TELEGRAM_BOT_PARALLEL=${TELEGRAM_BOT_PARALLEL:-3}
       - TELEGRAM_BOT_SEGMENTS=${TELEGRAM_BOT_SEGMENTS:-4}
+      - TELEGRAM_BOT_DL_FOLDER=${TELEGRAM_BOT_DL_FOLDER}
+      - TELEGRAM_BOT_BROWSE_ROOT=${TELEGRAM_BOT_BROWSE_ROOT}
+      - JELLYFIN_URL=${JELLYFIN_URL:-}
+      - JELLYFIN_API_KEY=${JELLYFIN_API_KEY:-}
+      - JELLYFIN_PATH_MAP=${JELLYFIN_PATH_MAP:-}
+      - PLEX_URL=${PLEX_URL:-}
+      - PLEX_TOKEN=${PLEX_TOKEN:-}
+      - PLEX_PATH_MAP=${PLEX_PATH_MAP:-}
     volumes:
-      - ${TELEGRAM_BOT_DL_FOLDER}:/download
+      # Same path inside and outside, so the folder picker shows real disk paths
+      - ${TELEGRAM_BOT_BROWSE_ROOT}:${TELEGRAM_BOT_BROWSE_ROOT}
       - ./data:/data
+    extra_hosts:
+      - host.docker.internal:host-gateway
     restart: unless-stopped

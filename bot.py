@@ -14,6 +14,9 @@ import re
 import shutil
 import time
 import unicodedata
+import urllib.parse
+import urllib.request
+import xml.etree.ElementTree as ET
 from dataclasses import dataclass, field
 
 from telethon import Button, TelegramClient, events
@@ -29,6 +32,7 @@ MAX_NAME_LEN = 100
 MAX_MSG_LEN = 4000           # Telegram allows 4096 characters per message
 BAR_WIDTH = 12
 MAX_PARALLEL = 5
+MAX_SEGMENTS = 8
 MAX_BUTTON_ROWS = 20
 CHUNK = 512 * 1024           # Telegram's biggest download request
 SEGMENT_MIN = 64 * 2**20     # Files smaller than this are downloaded as a single segment
@@ -36,12 +40,15 @@ RESUME_BACKOFF = 8 * 2**20   # On resume, re-download this much of each segment 
 RETRY_WAITS = [5, 15, 30, 60, 120]
 SPACE_MARGIN = 2**30         # Keep at least this much free on the download disk
 HISTORY_LEN = 200
-ACTION_ICONS = {"up": "⏫", "now": "⚡", "pause": "⏸", "resume": "▶", "rename": "✏️", "cancel": "✖"}
-ACTIONS = {"queued": ("up", "now", "pause", "rename", "cancel"), "downloading": ("pause", "rename", "cancel"),
-           "paused": ("resume", "rename", "cancel"), "failed": ("resume", "cancel")}
+BROWSE_PAGE = 10           # Folders per page in the folder picker
+ACTION_ICONS = {"up": "⏫", "now": "⚡", "pause": "⏸", "resume": "▶", "rename": "✏️", "folder": "📁", "cancel": "✖"}
+ACTIONS = {"queued": ("up", "now", "pause", "rename", "folder", "cancel"),
+           "downloading": ("pause", "rename", "folder", "cancel"),
+           "paused": ("resume", "rename", "folder", "cancel"), "failed": ("resume", "cancel")}
 HELP = ("Send me videos or files and I'll download them.\n"
         "The caption (or a text sent just before) is the file name.\n\n"
         "/status: show the downloads message again\n"
+        "/settings: download folder, parallel downloads, connections per file\n"
         "/space: free disk space\n"
         "/history: last downloads")
 
@@ -63,6 +70,8 @@ def parse_args():
                    help="Number of simultaneous downloads (default: from env or 3)")
     p.add_argument("--segments", type=int, default=int(env("TELEGRAM_BOT_SEGMENTS", 4)),
                    help="Parallel connections per file (default: from env or 4)")
+    p.add_argument("--browse-root", default=env("TELEGRAM_BOT_BROWSE_ROOT", "/"),
+                   help="The folder picker can't go above this folder (default: from env or /)")
     p.add_argument("-v", "--verbose", action="count", default=0, help="Increase verbosity (-v info, -vv debug)")
     return p.parse_args()
 
@@ -219,6 +228,108 @@ def buttons_key(rows):
     return [[(b.text, b.data) for b in r] for r in rows or []]
 
 
+class Libraries:
+    """Tells Jellyfin and Plex about new files so they show up right away, without waiting for a scan."""
+
+    def __init__(self):
+        env = os.getenv
+        self.jellyfin_url = env("JELLYFIN_URL", "").rstrip("/")
+        self.jellyfin_key = env("JELLYFIN_API_KEY", "")
+        self.jellyfin_map = parse_path_map(env("JELLYFIN_PATH_MAP", ""))
+        self.plex_url = env("PLEX_URL", "").rstrip("/")
+        self.plex_token = env("PLEX_TOKEN", "")
+        self.plex_map = parse_path_map(env("PLEX_PATH_MAP", ""))
+
+    def status(self):
+        return {"Jellyfin": bool(self.jellyfin_url and self.jellyfin_key), "Plex": bool(self.plex_url and self.plex_token)}
+
+    def updated(self, path):
+        """Notifies in the background: a library being down must never delay or break a download."""
+        for name, ok in self.status().items():
+            if ok:
+                asyncio.create_task(self._notify(name, path))
+
+    async def _notify(self, name, path):
+        try:
+            if name == "Jellyfin":
+                await asyncio.to_thread(self._jellyfin, path)
+            else:
+                await asyncio.to_thread(self._plex, path)
+        except Exception as e:
+            log.warning("Unable to notify %s about %s: %s", name, path, e)
+
+    def _jellyfin(self, path):
+        body = json.dumps({"Updates": [{"Path": map_path(path, self.jellyfin_map), "UpdateType": "Created"}]}).encode()
+        req = urllib.request.Request(f"{self.jellyfin_url}/Library/Media/Updated", data=body, method="POST",
+                                     headers={"Content-Type": "application/json",
+                                              "Authorization": f'MediaBrowser Token="{self.jellyfin_key}"'})
+        urllib.request.urlopen(req, timeout=15).close()
+        log.info("Jellyfin notified: %s", path)
+
+    def _plex(self, path):
+        folder = os.path.dirname(map_path(path, self.plex_map))
+        q = urllib.parse.urlencode({"X-Plex-Token": self.plex_token})
+        with urllib.request.urlopen(f"{self.plex_url}/library/sections?{q}", timeout=15) as r:
+            root = ET.fromstring(r.read())
+        for section in root.iter("Directory"):  # Partial scan of the folder in every library that contains it
+            for loc in section.iter("Location"):
+                lib = loc.get("path", "").rstrip("/")
+                if folder == lib or folder.startswith(lib + "/"):
+                    q = urllib.parse.urlencode({"path": folder, "X-Plex-Token": self.plex_token})
+                    urllib.request.urlopen(f"{self.plex_url}/library/sections/{section.get('key')}/refresh?{q}",
+                                           timeout=15).close()
+                    log.info("Plex notified (%s): %s", section.get("title"), folder)
+
+
+def parse_path_map(text):
+    """'/host/a=/lib/a,/host/b=/lib/b' -> [('/host/a', '/lib/a'), ...], longest first."""
+    pairs = [tuple(p.strip().rstrip("/") for p in x.split("=", 1)) for x in text.split(",") if "=" in x]
+    return sorted(pairs, key=lambda p: -len(p[0]))
+
+
+def map_path(path, mapping):
+    """Translates a path as the bot sees it into the path the media server sees."""
+    for src, dst in mapping:
+        if path == src or path.startswith(src + "/"):
+            return dst + path[len(src):]
+    return path
+
+
+@dataclass
+class Browser:
+    """A folder picker shown as a message with buttons: for the default folder or for one download."""
+    target: object         # "default" or an item id
+    path: str
+    page: int = 0
+    msg: object = None
+    dirs: list = field(default_factory=list)
+
+    def render(self, root, title):
+        try:
+            self.dirs = sorted((d.name for d in os.scandir(self.path) if d.is_dir() and not d.name.startswith(".")),
+                               key=str.lower)
+        except OSError:
+            self.dirs = []
+        pages = max(1, math.ceil(len(self.dirs) / BROWSE_PAGE))
+        self.page = min(self.page, pages - 1)
+        shown = self.dirs[self.page * BROWSE_PAGE:(self.page + 1) * BROWSE_PAGE]
+        rows = [[Button.inline(f"📁 {d[:28]}", f"bd:{self.page * BROWSE_PAGE + n + k}")
+                 for k, d in enumerate(shown[n:n + 2])] for n in range(0, len(shown), 2)]
+        nav = []
+        if self.path != root:
+            nav.append(Button.inline("⬆ Up", "bu:0"))
+        if pages > 1:
+            nav += [Button.inline("◀", "bp:-1"), Button.inline(f"{self.page + 1}/{pages}", "noop:0"),
+                    Button.inline("▶", "bp:1")]
+        if nav:
+            rows.append(nav)
+        rows.append([Button.inline("✅ Use this folder", "bk:0"), Button.inline("✖ Close", "bx:0")])
+        text = f"📁 <b>{html.escape(title)}</b>\n<code>{html.escape(self.path)}</code>"
+        if not self.dirs:
+            text += "\n<i>No subfolders</i>"
+        return text, rows
+
+
 class Bot:
     def __init__(self, args):
         self.args = args
@@ -227,7 +338,14 @@ class Bot:
                                      api_id=args.api_id, api_hash=args.api_hash)
         self.queue_file = os.path.join(args.session_folder, "queue.json")
         self.history_file = os.path.join(args.session_folder, "history.json")
-        self.parallel = max(1, min(MAX_PARALLEL, args.parallel))
+        self.settings_file = os.path.join(args.session_folder, "settings.json")
+        self.root = os.path.abspath(args.browse_root)
+        settings = read_json(self.settings_file, {})
+        self.folder = settings.get("folder") or os.path.abspath(args.download_folder)
+        self.segments = settings.get("segments") or args.segments
+        self.parallel = max(1, min(MAX_PARALLEL, settings.get("parallel") or args.parallel))
+        self.libraries = Libraries()
+        self.browsers = {}      # {user_id: Browser}
         self.pending_text = {}  # {user_id: (timestamp, text)}
         self.renaming = {}      # {user_id: (item_id, timestamp)}
         self.reserved = set()   # Paths of downloads not finished yet
@@ -242,20 +360,24 @@ class Bot:
 
     # --- Persistence: the queue survives restarts, downloads resume from their .part files ---
 
+    def save_settings(self):
+        try:
+            write_json(self.settings_file, {"folder": self.folder, "parallel": self.parallel, "segments": self.segments})
+        except Exception as e:
+            log.warning("Unable to save the settings: %s", e)
+
     def save(self):
         open_items = [i for i in self.items.values() if not i.closed]
         order = {i.id: n for n, i in enumerate(self.waiting)}
         open_items.sort(key=lambda i: (order.get(i.id, -1), i.id))  # Running first, then queue order
         try:
-            write_json(self.queue_file, {"next_id": self.next_id, "parallel": self.parallel,
-                                         "items": [i.to_json() for i in open_items]})
+            write_json(self.queue_file, {"next_id": self.next_id, "items": [i.to_json() for i in open_items]})
         except Exception as e:
             log.warning("Unable to save the queue: %s", e)
 
     def restore(self):
         data = read_json(self.queue_file, {})
         self.next_id = data.get("next_id", 1)
-        self.parallel = data.get("parallel", self.parallel)
         for d in data.get("items", []):
             item = Item(**d)
             if item.state in ("downloading", "queued"):
@@ -330,9 +452,9 @@ class Bot:
 
     # --- File names ---
 
-    def unique_path(self, name, ext):
-        """A path in the download folder not taken nor queued: 'name.ext', 'name (1).ext'..."""
-        folder = self.args.download_folder
+    def unique_path(self, name, ext, folder=None):
+        """A path in the folder not taken nor queued: 'name.ext', 'name (1).ext'..."""
+        folder = folder or self.folder
         candidate, n = f"{name}{ext}", 1
         while True:
             path = os.path.join(folder, candidate)
@@ -356,12 +478,24 @@ class Bot:
         name = clean_name(text)
         if not name:
             return None
+        return self.relocate(item, name, os.path.dirname(item.path))
+
+    def relocate(self, item, name, folder):
+        """Changes the name and/or folder of a download, moving its .part file if it has one."""
         ext = os.path.splitext(item.path)[1]
+        if name.endswith(ext):
+            name = name[:-len(ext)]
         old = item.path
-        item.name, item.path = self.unique_path(name, ext)
-        if os.path.exists(old + ".part"):  # A running download keeps writing to it: Linux renames open files fine
-            os.rename(old + ".part", item.path + ".part")
         self.reserved.discard(old)
+        new_name, new_path = self.unique_path(name, ext, folder)
+        if os.path.exists(old + ".part"):  # A running download keeps writing to it: Linux renames open files fine
+            try:
+                os.rename(old + ".part", new_path + ".part")
+            except OSError as e:
+                self.reserved.discard(new_path)
+                self.reserved.add(old)
+                raise RuntimeError(f"can't move it there ({e.strerror})")
+        item.name, item.path = new_name, new_path
         self.save()
         return item.name
 
@@ -401,6 +535,7 @@ class Bot:
             self.reserved.discard(item.path)
             self.add_history(item)
             log.info("Download complete: %s", item.path)
+            self.libraries.updated(item.path)
         except asyncio.CancelledError:
             item.note = ""  # Paused, cancelled or preempted: whoever stopped it set the new state
         except Exception as e:
@@ -426,7 +561,7 @@ class Bot:
     def check_space(self, item):
         others = sum(i.total - i.current for i in self.items.values() if i.state == "downloading" and i is not item)
         needed = item.total - item.current + others + SPACE_MARGIN
-        free = shutil.disk_usage(self.args.download_folder).free
+        free = shutil.disk_usage(os.path.dirname(item.path)).free
         if free < needed:
             raise NoSpace(f"Not enough space: needs {gb(needed)}, {gb(free)} free")
 
@@ -434,7 +569,7 @@ class Bot:
         if os.path.exists(part):  # A .part from an older version: continue it as a single segment
             pos = os.path.getsize(part) // CHUNK * CHUNK
             return [[0, total, min(pos, total)]]
-        n = max(1, self.args.segments) if total >= SEGMENT_MIN else 1
+        n = max(1, self.segments) if total >= SEGMENT_MIN else 1
         size = math.ceil(total / n / 2**20) * 2**20 or CHUNK
         return [[s, min(s + size, total), s] for s in range(0, max(total, 1), size)]
 
@@ -446,6 +581,7 @@ class Bot:
                 raise RuntimeError("the message is no longer available")
         item.total = item.message.file.size or 0
         part = item.path + ".part"
+        os.makedirs(os.path.dirname(item.path), exist_ok=True)
         if not item.segments or not os.path.exists(part):
             item.segments = self.plan_segments(item.total, part)
         else:  # Resuming: back off a bit in case the last written data didn't reach the disk
@@ -533,8 +669,11 @@ class Bot:
                 return await self.send(chat_id, "Nothing downloading right now.")
             board.repost = True
             await self.refresh(board)
+        elif cmd == "/settings":
+            text, rows = self.render_settings()
+            await self.send(chat_id, text, parse_mode="html", buttons=rows)
         elif cmd == "/space":
-            u = shutil.disk_usage(self.args.download_folder)
+            u = shutil.disk_usage(self.folder)
             await self.send(chat_id, f"💾 {gb(u.free)} free of {gb(u.total)} ({u.used / u.total * 100:.0f}% used)")
         elif cmd == "/history":
             history = read_json(self.history_file, [])[-15:]
@@ -545,22 +684,115 @@ class Bot:
         else:
             await self.send(chat_id, HELP)
 
+    def render_settings(self):
+        libs = " · ".join(f"{k} {'✅' if v else '—'}" for k, v in self.libraries.status().items())
+        text = (f"⚙️ <b>Settings</b>\n"
+                f"📁 Download folder: <code>{html.escape(self.folder)}</code>\n"
+                f"⬇ Downloads at once: {self.parallel}\n"
+                f"🔀 Connections per file: {self.segments}\n"
+                f"📺 Libraries: {libs}")
+        rows = [[Button.inline("📁 Change download folder", "folder:0")],
+                [Button.inline("➖", "par:-1"), Button.inline(f"{self.parallel} at once", "noop:0"), Button.inline("➕", "par:1")],
+                [Button.inline("➖", "seg:-1"), Button.inline(f"{self.segments} connections", "noop:0"), Button.inline("➕", "seg:1")]]
+        return text, rows
+
+    def browser_title(self, browser):
+        if browser.target == "default":
+            return "Download folder for new files"
+        item = self.items.get(browser.target)
+        return f"Folder for \"{item.name}\"" if item else "Folder"
+
+    async def show_browser(self, event, browser):
+        text, rows = browser.render(self.root, self.browser_title(browser))
+        if browser.msg is None:
+            browser.msg = await self.send(event.chat_id, text, parse_mode="html", buttons=rows)
+        else:
+            try:
+                await self.client.edit_message(event.chat_id, browser.msg.id, text, parse_mode="html", buttons=rows)
+            except MessageNotModifiedError:
+                pass
+
+    async def browse(self, event, action, arg):
+        """Handles the folder picker buttons; returns a short note for the user, if any."""
+        b = self.browsers.get(event.sender_id)
+        if b is None or b.msg is None or b.msg.id != event.message_id:
+            return "This folder picker has expired"
+        if action == "bd" and 0 <= arg < len(b.dirs):
+            b.path, b.page = os.path.join(b.path, b.dirs[arg]), 0
+        elif action == "bu" and b.path != self.root:
+            b.path, b.page = os.path.dirname(b.path), 0
+        elif action == "bp":
+            b.page = max(0, b.page + arg)
+        elif action in ("bk", "bx"):
+            del self.browsers[event.sender_id]
+            note = None
+            if action == "bk":
+                note = self.choose_folder(b)
+            try:
+                await self.client.delete_messages(event.chat_id, b.msg.id)
+            except Exception:
+                pass
+            if action == "bk" and b.target == "default":
+                text, rows = self.render_settings()
+                await self.send(event.chat_id, text, parse_mode="html", buttons=rows)
+            return note
+        await self.show_browser(event, b)
+        return None
+
+    def choose_folder(self, b):
+        if b.target == "default":
+            self.folder = b.path
+            self.save_settings()
+            return "New files will go here"
+        item = self.items.get(b.target)
+        if item is None or item.closed:
+            return "That download is already finished"
+        try:
+            self.relocate(item, item.name, b.path)
+        except RuntimeError as e:
+            return str(e)
+        return "Moved"
+
     async def on_button(self, event):
         if event.sender_id not in self.allowed:
             return await event.answer("Not allowed")
         action, _, arg = event.data.decode().partition(":")
+        if action in ("bd", "bu", "bp", "bk", "bx"):
+            return await event.answer(await self.browse(event, action, int(arg)) or "")
+        if action in ("par", "seg") and await self.is_settings_message(event):
+            await self.apply(action, int(arg), event)
+            await event.answer("")
+            text, rows = self.render_settings()
+            try:
+                await event.edit(text, parse_mode="html", buttons=rows)
+            except MessageNotModifiedError:
+                pass
+            return
         note = await self.apply(action, int(arg), event)
         await event.answer(note or "")
         for board in list(self.live):
             if board.msg is not None and board.msg.id == event.message_id:
                 await self.refresh(board)
 
+    async def is_settings_message(self, event):
+        msg = await event.get_message()
+        return bool(msg and msg.raw_text.startswith("⚙️"))
+
     async def apply(self, action, arg, event=None):
         """Runs a button action; returns a short note for the user, if any."""
         if action == "par":
             self.parallel = max(1, min(MAX_PARALLEL, self.parallel + arg))
+            self.save_settings()
             self.schedule()  # Lowering it lets running downloads finish; it applies to the next ones
             return f"{self.parallel} at once"
+        if action == "seg":
+            self.segments = max(1, min(MAX_SEGMENTS, self.segments + arg))
+            self.save_settings()  # Applies to the next files started
+            return f"{self.segments} connections per file"
+        if action == "folder" and arg == 0 and event is not None:
+            self.browsers[event.sender_id] = b = Browser("default", self.folder if self.folder.startswith(self.root) else self.root)
+            await self.show_browser(event, b)
+            return None
         item = self.items.get(arg)
         if item is None:
             return None
@@ -584,6 +816,10 @@ class Bot:
             item.state, item.error = "queued", ""
             self.waiting.append(item)
             self.schedule()
+        elif action == "folder" and not item.closed and event is not None:
+            folder = os.path.dirname(item.path)
+            self.browsers[event.sender_id] = b = Browser(item.id, folder if folder.startswith(self.root) else self.root)
+            await self.show_browser(event, b)
         elif action == "rename" and not item.closed and event is not None:
             self.renaming[event.sender_id] = (item.id, time.time())
             await self.send(event.chat_id, f"✏️ Send the new name for \"{item.name}\"")
