@@ -70,6 +70,13 @@ Only the users listed in `TELEGRAM_BOT_ALLOWED_USERS` can use the bot; messages 
 - Up to `TELEGRAM_BOT_PARALLEL` files (3 by default) download at the same time; the rest wait in the queue.
 - A single status message per chat shows every file of the batch with a progress bar, percentage and speed. It moves to the bottom of the chat when new files arrive.
 - A failed download is shown as failed and the queue goes on with the next one.
+- The status message has buttons for each file (numbered as in the list):
+  - ⏫ move it to the front of the queue
+  - ⚡ start it now, pausing the last started download if all slots are busy (it resumes as soon as there is room)
+  - ⏸ / ▶ pause and resume (resuming continues from the `.part` file instead of starting over)
+  - 🔁 retry a failed download, from where it stopped
+  - ✖ cancel it and delete its `.part` file
+  - ➖ / ➕ change how many downloads run at once (1 to 5)
 
 ## Running the Bot
 
