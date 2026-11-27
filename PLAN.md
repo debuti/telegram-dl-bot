@@ -1,6 +1,6 @@
 # telegram-dl-bot — plan
 
-Estado actual (v2.1.0): Telethon + cryptg, descargas paralelas (3 por defecto, máx. 5) con
+Estado actual (v2.2.0): Telethon + cryptg, descargas paralelas (3 por defecto, máx. 5) con
 segmentos (hasta 8), un único mensaje de estado con barras, prioridad/pausa/reanudar/cancelar/
 renombrar/carpeta por botones, `/settings` con navegador de carpetas, persistencia en `data/`,
 historial, comprobación de espacio, reintentos, aviso a Jellyfin (probado) y Plex (token puesto,
@@ -30,9 +30,8 @@ refresco sin verificar aún).
 
 - Quitar el servicio viejo `/var/lib/telegram-dl-bot.service` (necesita sudo; pedírselo al
   usuario) y `telegram-dl-bot.service` del repo si ya no se usa.
-- Tests: el arnés con cliente falso está en `/tmp/tgtest/` (se perderá). Moverlo a `tests/` del
-  repo y que se pueda correr con un comando (`docker run ... -I tests/t.py`).
-- `bot.py` va por ~650 líneas: partirlo en módulos (scheduler/descarga, UI/botones, libraries,
+- Tests: `python3 tests/test_bot.py` (cliente falso, sin red). Ampliarlo con cada cambio.
+- `bot.py` va por ~900 líneas: partirlo en módulos (scheduler/descarga, UI/botones, libraries,
   settings) antes de crecer más.
 
 ## Ideas propuestas (sin aprobar; preguntar antes)

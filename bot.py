@@ -33,7 +33,8 @@ MAX_MSG_LEN = 4000           # Telegram allows 4096 characters per message
 BAR_WIDTH = 12
 MAX_PARALLEL = 5
 MAX_SEGMENTS = 8
-MAX_BUTTON_ROWS = 20
+MAX_BUTTONS = 100            # Telegram rejects messages with more inline buttons
+MAX_ERROR_LEN = 200
 CHUNK = 512 * 1024           # Telegram's biggest download request
 SEGMENT_MIN = 64 * 2**20     # Files smaller than this are downloaded as a single segment
 RESUME_BACKOFF = 8 * 2**20   # On resume, re-download this much of each segment (unflushed data)
@@ -45,7 +46,7 @@ ACTION_ICONS = {"up": "⏫", "now": "⚡", "pause": "⏸", "resume": "▶", "ren
 ACTIONS = {"queued": ("up", "now", "pause", "rename", "folder", "cancel"),
            "downloading": ("pause", "rename", "folder", "cancel"),
            "paused": ("resume", "rename", "folder", "cancel"), "failed": ("resume", "cancel")}
-HELP = ("Send me videos or files and I'll download them.\n"
+HELP = ("Send me videos, photos or files and I'll download them.\n"
         "The caption (or a text sent just before) is the file name.\n\n"
         "/status: show the downloads message again\n"
         "/settings: download folder, parallel downloads, connections per file\n"
@@ -89,6 +90,8 @@ def clean_name(text):
 
 def get_file_extension(message):
     """Extension from the original file name, else from the MIME type, else .mp4."""
+    if message.photo:
+        return ".jpg"
     doc = message.document
     if doc:
         for attr in doc.attributes or []:
@@ -113,6 +116,12 @@ def gb(n):
 def bar(fraction, width=BAR_WIDTH):
     filled = round(max(0.0, min(1.0, fraction)) * width)
     return "▰" * filled + "▱" * (width - filled)
+
+
+def inside(path, root):
+    """Whether path is root or below it (so '/data2' is not inside '/data')."""
+    path, root = os.path.abspath(path), os.path.abspath(root)
+    return path == root or path.startswith(root.rstrip("/") + "/")
 
 
 def write_json(path, data):
@@ -207,17 +216,22 @@ class Board:
             else:
                 lines.append(f"{n}. ❌ {name}: {html.escape(i.error)}")
         text = "\n".join([f"<b>{head}</b>", *lines])
-        if len(text) > MAX_MSG_LEN:  # Too many files: collapse the finished ones
+        if len(text) > MAX_MSG_LEN:  # Too many files: collapse the finished ones, then cut whole lines
             keep = [l for l, i in zip(lines, self.items) if not i.closed or i.state == "failed"]
-            text = "\n".join([f"<b>{head}</b>", *keep, f"✅ {done} done"])[:MAX_MSG_LEN]
+            tail = [f"✅ {done} done"] if done else []
+            while keep and len("\n".join([f"<b>{head}</b>", *keep, *tail])) > MAX_MSG_LEN:
+                keep.pop()
+                tail = [f"… {len(lines) - len(keep) - done} more", *([f"✅ {done} done"] if done else [])]
+            text = "\n".join([f"<b>{head}</b>", *keep, *tail])
         return text, self.buttons(parallel)
 
     def buttons(self, parallel):
-        rows = []
+        rows, room = [], MAX_BUTTONS - 3  # Keep room for the parallelism row
         for n, i in enumerate(self.items, 1):
-            if i.state in ACTIONS and len(rows) < MAX_BUTTON_ROWS:
+            if i.state in ACTIONS and len(ACTIONS[i.state]) <= room:
                 icons = dict(ACTION_ICONS, resume="🔁" if i.state == "failed" else "▶")
                 rows.append([Button.inline(f"{n} {icons[a]}", f"{a}:{i.id}") for a in ACTIONS[i.state]])
+                room -= len(ACTIONS[i.state])
         if not self.finished():
             rows.append([Button.inline("➖", "par:-1"), Button.inline(f"{parallel} at once", "noop:0"),
                          Button.inline("➕", "par:1")])
@@ -233,6 +247,7 @@ class Libraries:
 
     def __init__(self):
         env = os.getenv
+        self.tasks = set()  # Keeps a reference so running notifications aren't garbage collected
         self.jellyfin_url = env("JELLYFIN_URL", "").rstrip("/")
         self.jellyfin_key = env("JELLYFIN_API_KEY", "")
         self.jellyfin_map = parse_path_map(env("JELLYFIN_PATH_MAP", ""))
@@ -247,7 +262,9 @@ class Libraries:
         """Notifies in the background: a library being down must never delay or break a download."""
         for name, ok in self.status().items():
             if ok:
-                asyncio.create_task(self._notify(name, path))
+                task = asyncio.create_task(self._notify(name, path))
+                self.tasks.add(task)
+                task.add_done_callback(self.tasks.discard)
 
     async def _notify(self, name, path):
         try:
@@ -486,6 +503,8 @@ class Bot:
         if name.endswith(ext):
             name = name[:-len(ext)]
         old = item.path
+        if os.path.join(folder, name + ext) == old:  # Same name and folder: nothing to do
+            return item.name
         self.reserved.discard(old)
         new_name, new_path = self.unique_path(name, ext, folder)
         if os.path.exists(old + ".part"):  # A running download keeps writing to it: Linux renames open files fine
@@ -511,24 +530,28 @@ class Bot:
 
     async def run_item(self, item):
         try:
-            for attempt in range(len(RETRY_WAITS) + 1):
+            attempt = 0  # Failed tries in a row without progress
+            while True:
+                before = item.current
                 try:
                     await self.download(item)
                     break
                 except (asyncio.CancelledError, NoSpace):
                     raise
-                except FileReferenceExpiredError:
-                    item.message, wait = None, 1  # Fetch the message again to get a fresh reference
+                except FileReferenceExpiredError as e:
+                    item.message, wait, error = None, 1, e  # Fetch the message again to get a fresh reference
                 except FloodWaitError as e:
-                    wait = e.seconds + 1
+                    wait, error = e.seconds + 1, e
                 except Exception as e:
-                    log.warning("Download error (try %s): %s: %s", attempt + 1, item.name, e)
-                    if attempt == len(RETRY_WAITS):
-                        raise
-                    wait = RETRY_WAITS[attempt]
+                    wait, error = None, e
+                if item.current > before:  # It was progressing: a fresh set of retries
+                    attempt = 0
+                log.warning("Download error (try %s): %s: %s", attempt + 1, item.name, error)
                 if attempt == len(RETRY_WAITS):
-                    raise RuntimeError("too many retries")
+                    raise error
+                wait = wait or RETRY_WAITS[attempt]
                 item.note = f"retrying in {wait}s ({attempt + 1}/{len(RETRY_WAITS)})"
+                attempt += 1
                 await asyncio.sleep(wait)
                 item.note = ""
             item.state, item.note = "done", ""
@@ -544,7 +567,7 @@ class Bot:
             else:
                 log.exception("Download failed: %s", item.name)
             item.state, item.note = "failed", ""
-            item.error = str(e) if isinstance(e, NoSpace) else f"{type(e).__name__}: {e}"
+            item.error = (str(e) if isinstance(e, NoSpace) else f"{type(e).__name__}: {e}")[:MAX_ERROR_LEN]
         finally:
             self.active.pop(item.id, None)
             self.schedule()
@@ -588,6 +611,8 @@ class Bot:
             for seg in item.segments:
                 seg[2] = max(seg[0], (seg[2] - RESUME_BACKOFF) // CHUNK * CHUNK)
         self.check_space(item)
+        if item.message.photo:  # Small, and Telethon's size for photos isn't what it downloads: one plain request
+            return await self.download_photo(item, part)
         item.started, item.resumed_from = time.monotonic(), item.current
         log.info("Downloading: %s (%s segments, from %s)", item.name, len(item.segments), mb(item.current))
         fd = os.open(part, os.O_RDWR | os.O_CREAT, 0o644)
@@ -604,6 +629,15 @@ class Bot:
             raise RuntimeError(f"incomplete download ({item.current} of {item.total} bytes)")
         part = item.path + ".part"  # item.path may have changed if renamed meanwhile
         os.truncate(part, item.total)
+        os.replace(part, item.path)
+
+    async def download_photo(self, item, part):
+        item.segments, item.started, item.resumed_from = [[0, item.total, 0]], time.monotonic(), 0
+        with open(part, "wb") as f:
+            await self.client.download_media(item.message, file=f)
+        part = item.path + ".part"  # item.path may have changed if renamed meanwhile
+        item.total = os.path.getsize(part)
+        item.segments = [[0, item.total, item.total]]
         os.replace(part, item.path)
 
     async def download_segment(self, item, seg, fd):
@@ -642,8 +676,8 @@ class Bot:
             self.pending_text[event.sender_id] = (time.time(), event.raw_text)
             return
 
-        if not (event.video or event.document):
-            await self.send(chat_id, "🗙 Unable to manage message, send videos or documents.")
+        if not (event.video or event.document or event.photo):
+            await self.send(chat_id, "🗙 Unable to manage message, send videos, photos or documents.")
             return
 
         file_name, file_path = self.unique_path(self.pick_name(event), get_file_extension(event.message))
@@ -719,7 +753,7 @@ class Bot:
             return "This folder picker has expired"
         if action == "bd" and 0 <= arg < len(b.dirs):
             b.path, b.page = os.path.join(b.path, b.dirs[arg]), 0
-        elif action == "bu" and b.path != self.root:
+        elif action == "bu" and b.path != self.root and inside(os.path.dirname(b.path), self.root):
             b.path, b.page = os.path.dirname(b.path), 0
         elif action == "bp":
             b.page = max(0, b.page + arg)
@@ -790,7 +824,7 @@ class Bot:
             self.save_settings()  # Applies to the next files started
             return f"{self.segments} connections per file"
         if action == "folder" and arg == 0 and event is not None:
-            self.browsers[event.sender_id] = b = Browser("default", self.folder if self.folder.startswith(self.root) else self.root)
+            self.browsers[event.sender_id] = b = Browser("default", self.folder if inside(self.folder, self.root) else self.root)
             await self.show_browser(event, b)
             return None
         item = self.items.get(arg)
@@ -818,7 +852,7 @@ class Bot:
             self.schedule()
         elif action == "folder" and not item.closed and event is not None:
             folder = os.path.dirname(item.path)
-            self.browsers[event.sender_id] = b = Browser(item.id, folder if folder.startswith(self.root) else self.root)
+            self.browsers[event.sender_id] = b = Browser(item.id, folder if inside(folder, self.root) else self.root)
             await self.show_browser(event, b)
         elif action == "rename" and not item.closed and event is not None:
             self.renaming[event.sender_id] = (item.id, time.time())

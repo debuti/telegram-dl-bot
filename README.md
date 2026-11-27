@@ -1,12 +1,12 @@
 # Telegram Video Downloader Bot
 
-This bot allows you to download videos and files from Telegram channels or groups, processing them one-by-one. The script uses Telethon for interacting with the Telegram API, so no other tools are required.
+This bot allows you to download videos, photos and files from Telegram channels or groups, several at a time. The script uses Telethon for interacting with the Telegram API, so no other tools are required.
 
 ## How It Works
 
 The bot listens for incoming messages in Telegram.
 
-If the message contains a video or file, it gets queued for download.
+If the message contains a video, photo or file, it gets queued for download.
 
 The bot downloads each file sequentially and updates the user with the progress.
 
@@ -93,7 +93,7 @@ Only the users listed in `TELEGRAM_BOT_ALLOWED_USERS` can use the bot; messages 
 
 ## Running the Bot
 
-To start the bot, simply run the Python script with the appropriate arguments. The bot will listen for video messages and download them one by one.
+To start the bot, simply run the Python script with the appropriate arguments. The bot will listen for videos, photos and files and download them.
 
 Don't forget to source your `.env` file
 
@@ -126,3 +126,12 @@ sudo systemctl start telegram-dl-bot.service
 
 ## License
 This project is licensed under the MIT License - see the LICENSE file for details.
+
+## Tests
+
+Offline tests with a fake Telegram client (no network, no account needed):
+
+```bash
+pip install -r requirements.txt
+python3 tests/test_bot.py
+```
