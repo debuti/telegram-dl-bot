@@ -54,6 +54,9 @@ TELEGRAM_BOT_ALLOWED_USERS=123456789
 # Number of simultaneous downloads
 TELEGRAM_BOT_PARALLEL=3
 
+# Parallel connections per file
+TELEGRAM_BOT_SEGMENTS=4
+
 # Default download folder
 TELEGRAM_BOT_DL_FOLDER=/path/to/downloads
 ```
@@ -64,7 +67,7 @@ Only the users listed in `TELEGRAM_BOT_ALLOWED_USERS` can use the bot; messages 
 
 ## Behaviour
 
-- The file name is the media caption, or a text sent up to 5 s before the media, or the current date.
+- The file name is the first line of the media caption, or a text sent up to 5 s before the media, or the original file name, or the current date. Emojis, symbols and underscores are removed.
 - Existing files are never overwritten: `name (1).mp4`, `name (2).mp4`...
 - Files are downloaded as `name.ext.part` and renamed when complete.
 - Up to `TELEGRAM_BOT_PARALLEL` files (3 by default) download at the same time; the rest wait in the queue.
@@ -76,7 +79,13 @@ Only the users listed in `TELEGRAM_BOT_ALLOWED_USERS` can use the bot; messages 
   - ⏸ / ▶ pause and resume (resuming continues from the `.part` file instead of starting over)
   - 🔁 retry a failed download, from where it stopped
   - ✖ cancel it and delete its `.part` file
+  - ✏️ rename it (send the new name as the next message)
   - ➖ / ➕ change how many downloads run at once (1 to 5)
+- Each file is downloaded with several connections at once (`TELEGRAM_BOT_SEGMENTS`, 4 by default).
+- Network errors and Telegram flood waits are retried automatically, continuing from where it stopped.
+- The queue is saved in `data/queue.json`: after a restart, downloads resume from their `.part` files.
+- Before starting a file it checks there is enough free disk space.
+- Commands: `/status` (show the downloads message again), `/space` (free disk space), `/history` (last downloads).
 
 ## Running the Bot
 

@@ -5,27 +5,45 @@ import argparse
 import asyncio
 import datetime
 import html
+import json
 import logging
+import math
 import mimetypes
 import os
 import re
+import shutil
 import time
+import unicodedata
 from dataclasses import dataclass, field
 
 from telethon import Button, TelegramClient, events
-from telethon.errors import MessageIdInvalidError, MessageNotModifiedError
+from telethon.errors import (FileReferenceExpiredError, FloodWaitError, MessageIdInvalidError,
+                             MessageNotModifiedError)
 from telethon.tl.types import DocumentAttributeFilename
 
 SESSION_NAME = "telegram-dl-bot"
-PROGRESS_EVERY_S = 4       # Seconds between status message updates (avoids Telegram flood limits)
-FILENAME_MSG_WINDOW_S = 5  # A text sent this close before a media is used as its file name
+PROGRESS_EVERY_S = 4         # Seconds between status message updates (avoids Telegram flood limits)
+FILENAME_MSG_WINDOW_S = 5    # A text sent this close before a media is used as its file name
+RENAME_WINDOW_S = 120        # After pressing ✏️, the next text within this time is the new name
 MAX_NAME_LEN = 100
-MAX_MSG_LEN = 4000          # Telegram allows 4096 characters per message
+MAX_MSG_LEN = 4000           # Telegram allows 4096 characters per message
 BAR_WIDTH = 12
 MAX_PARALLEL = 5
 MAX_BUTTON_ROWS = 20
-RESUME_ALIGN = 2**20       # Resumed downloads restart at a 1 MiB boundary (Telegram offset rules)
-ACTION_ICONS = {"up": "⏫", "now": "⚡", "pause": "⏸", "resume": "▶", "cancel": "✖"}
+CHUNK = 512 * 1024           # Telegram's biggest download request
+SEGMENT_MIN = 64 * 2**20     # Files smaller than this are downloaded as a single segment
+RESUME_BACKOFF = 8 * 2**20   # On resume, re-download this much of each segment (unflushed data)
+RETRY_WAITS = [5, 15, 30, 60, 120]
+SPACE_MARGIN = 2**30         # Keep at least this much free on the download disk
+HISTORY_LEN = 200
+ACTION_ICONS = {"up": "⏫", "now": "⚡", "pause": "⏸", "resume": "▶", "rename": "✏️", "cancel": "✖"}
+ACTIONS = {"queued": ("up", "now", "pause", "rename", "cancel"), "downloading": ("pause", "rename", "cancel"),
+           "paused": ("resume", "rename", "cancel"), "failed": ("resume", "cancel")}
+HELP = ("Send me videos or files and I'll download them.\n"
+        "The caption (or a text sent just before) is the file name.\n\n"
+        "/status: show the downloads message again\n"
+        "/space: free disk space\n"
+        "/history: last downloads")
 
 log = logging.getLogger("telegram-dl-bot")
 
@@ -37,20 +55,27 @@ def parse_args():
     p.add_argument("--api-hash", default=env("TELEGRAM_BOT_API_HASH", ""), help="Telegram API Hash (default: from env)")
     p.add_argument("--bot-token", default=env("TELEGRAM_BOT_TOKEN", ""), help="Telegram Bot Token (default: from env)")
     p.add_argument("--download-folder", default=env("TELEGRAM_BOT_DL_FOLDER", "downloads"), help="Download folder (default: from env)")
-    p.add_argument("--session-folder", default=env("TELEGRAM_BOT_SESSION_FOLDER", "."), help="Folder for the Telegram session file (default: from env or .)")
+    p.add_argument("--session-folder", default=env("TELEGRAM_BOT_SESSION_FOLDER", "."),
+                   help="Folder for the Telegram session, the queue and the history (default: from env or .)")
     p.add_argument("--allowed-users", default=env("TELEGRAM_BOT_ALLOWED_USERS", ""),
                    help="Comma-separated Telegram user IDs allowed to use the bot (default: from env). Empty = nobody.")
     p.add_argument("--parallel", type=int, default=int(env("TELEGRAM_BOT_PARALLEL", 3)),
                    help="Number of simultaneous downloads (default: from env or 3)")
+    p.add_argument("--segments", type=int, default=int(env("TELEGRAM_BOT_SEGMENTS", 4)),
+                   help="Parallel connections per file (default: from env or 4)")
     p.add_argument("-v", "--verbose", action="count", default=0, help="Increase verbosity (-v info, -vv debug)")
     return p.parse_args()
 
 
-def sanitize_filename(name):
-    """Makes a user-given name safe to use as a single file name (no paths, no hidden files)."""
-    name = re.sub(r'[<>:"/\\|?*\x00-\x1f]', "_", name)
-    name = name.strip().lstrip(".").strip()
-    return name[:MAX_NAME_LEN]
+def clean_name(text):
+    """A tidy, safe file name from a caption: first line, no emojis, symbols, underscores or paths."""
+    line = next((l for l in (text or "").splitlines() if l.strip()), "")
+    line = re.sub(r"\s*[|:/\\]+\s*", " - ", line)
+    line = "".join(c for c in line if unicodedata.category(c)[0] in "LNZ" or c in "()[]-.,'&!+#")
+    line = re.sub(r"\s+", " ", line)
+    line = re.sub(r"(\s*-\s*){2,}", " - ", line)
+    line = line.strip(" -.,")
+    return line[:MAX_NAME_LEN].strip()
 
 
 def get_file_extension(message):
@@ -72,23 +97,8 @@ def mb(n):
     return f"{n / 2**20:.1f} MB"
 
 
-@dataclass
-class Item:
-    id: int
-    name: str
-    path: str
-    message: object        # The Telegram message holding the media
-    board: object
-    state: str = "queued"  # queued | downloading | paused | done | failed | cancelled
-    current: int = 0
-    total: int = 0
-    started: float = 0.0
-    resumed_from: int = 0
-    error: str = ""
-
-    @property
-    def closed(self):
-        return self.state in ("done", "failed", "cancelled")
+def gb(n):
+    return f"{n / 2**30:.1f} GB"
 
 
 def bar(fraction, width=BAR_WIDTH):
@@ -96,8 +106,58 @@ def bar(fraction, width=BAR_WIDTH):
     return "▰" * filled + "▱" * (width - filled)
 
 
-def pct(item):
-    return int(item.current / item.total * 100) if item.total else 0
+def write_json(path, data):
+    tmp = path + ".tmp"
+    with open(tmp, "w") as f:
+        json.dump(data, f, ensure_ascii=False)
+    os.replace(tmp, path)
+
+
+def read_json(path, default):
+    try:
+        with open(path) as f:
+            return json.load(f)
+    except FileNotFoundError:
+        return default
+    except Exception as e:
+        log.warning("Unable to read %s: %s", path, e)
+        return default
+
+
+class NoSpace(Exception):
+    pass
+
+
+@dataclass
+class Item:
+    id: int
+    name: str
+    path: str
+    chat_id: int
+    msg_id: int
+    board: object = None
+    message: object = None  # The Telegram message holding the media (fetched again after a restart)
+    state: str = "queued"   # queued | downloading | paused | done | failed | cancelled
+    total: int = 0
+    segments: list = field(default_factory=list)  # [[start, end, pos], ...] byte ranges of the file
+    started: float = 0.0
+    resumed_from: int = 0
+    error: str = ""
+    note: str = ""          # Transient info, e.g. "retrying in 15s"
+
+    @property
+    def closed(self):
+        return self.state in ("done", "failed", "cancelled")
+
+    @property
+    def current(self):
+        return sum(pos - start for start, _, pos in self.segments)
+
+    def pct(self):
+        return int(self.current / self.total * 100) if self.total else 0
+
+    def to_json(self):
+        return {k: getattr(self, k) for k in ("id", "name", "path", "chat_id", "msg_id", "state", "total", "segments", "error")}
 
 
 @dataclass
@@ -122,14 +182,15 @@ class Board:
         lines = []
         for n, i in enumerate(self.items, 1):
             name = html.escape(i.name)
+            note = f" · <i>{html.escape(i.note)}</i>" if i.note else ""
             if i.state == "downloading":
                 speed = (i.current - i.resumed_from) / max(time.monotonic() - i.started, 1e-6)
                 lines.append(f"{n}. ⬇ <b>{name}</b>\n<code>{bar(i.current / i.total if i.total else 0)}</code> "
-                             f"{pct(i)}% · {i.current / 2**20:.0f}/{mb(i.total)} · {mb(speed)}/s")
+                             f"{i.pct()}% · {i.current / 2**20:.0f}/{mb(i.total)} · {mb(speed)}/s{note}")
             elif i.state == "queued":
-                lines.append(f"{n}. ⏳ {name}" + (f" · {pct(i)}%" if i.current else ""))
+                lines.append(f"{n}. ⏳ {name}" + (f" · {i.pct()}%" if i.current else "") + note)
             elif i.state == "paused":
-                lines.append(f"{n}. ⏸ {name} · {pct(i)}%")
+                lines.append(f"{n}. ⏸ {name} · {i.pct()}%")
             elif i.state == "done":
                 lines.append(f"{n}. ✅ {name}")
             elif i.state == "cancelled":
@@ -143,13 +204,11 @@ class Board:
         return text, self.buttons(parallel)
 
     def buttons(self, parallel):
-        actions = {"queued": ("up", "now", "pause", "cancel"), "downloading": ("pause", "cancel"),
-                   "paused": ("resume", "cancel"), "failed": ("resume", "cancel")}
         rows = []
         for n, i in enumerate(self.items, 1):
-            if i.state in actions and len(rows) < MAX_BUTTON_ROWS:
+            if i.state in ACTIONS and len(rows) < MAX_BUTTON_ROWS:
                 icons = dict(ACTION_ICONS, resume="🔁" if i.state == "failed" else "▶")
-                rows.append([Button.inline(f"{n} {icons[a]}", f"{a}:{i.id}") for a in actions[i.state]])
+                rows.append([Button.inline(f"{n} {icons[a]}", f"{a}:{i.id}") for a in ACTIONS[i.state]])
         if not self.finished():
             rows.append([Button.inline("➖", "par:-1"), Button.inline(f"{parallel} at once", "noop:0"),
                          Button.inline("➕", "par:1")])
@@ -166,8 +225,11 @@ class Bot:
         self.allowed = {int(x) for x in re.split(r"[,\s]+", args.allowed_users) if x}
         self.client = TelegramClient(os.path.join(args.session_folder, SESSION_NAME),
                                      api_id=args.api_id, api_hash=args.api_hash)
+        self.queue_file = os.path.join(args.session_folder, "queue.json")
+        self.history_file = os.path.join(args.session_folder, "history.json")
         self.parallel = max(1, min(MAX_PARALLEL, args.parallel))
         self.pending_text = {}  # {user_id: (timestamp, text)}
+        self.renaming = {}      # {user_id: (item_id, timestamp)}
         self.reserved = set()   # Paths of downloads not finished yet
         self.boards = {}        # {chat_id: current Board}
         self.live = []          # Boards whose message may still need updates (current and older ones)
@@ -176,12 +238,56 @@ class Bot:
         self.active = {}        # {item_id: Task}, in start order
         self.next_id = 1
         self.lock = asyncio.Lock()
+        self.closing = False
+
+    # --- Persistence: the queue survives restarts, downloads resume from their .part files ---
+
+    def save(self):
+        open_items = [i for i in self.items.values() if not i.closed]
+        order = {i.id: n for n, i in enumerate(self.waiting)}
+        open_items.sort(key=lambda i: (order.get(i.id, -1), i.id))  # Running first, then queue order
+        try:
+            write_json(self.queue_file, {"next_id": self.next_id, "parallel": self.parallel,
+                                         "items": [i.to_json() for i in open_items]})
+        except Exception as e:
+            log.warning("Unable to save the queue: %s", e)
+
+    def restore(self):
+        data = read_json(self.queue_file, {})
+        self.next_id = data.get("next_id", 1)
+        self.parallel = data.get("parallel", self.parallel)
+        for d in data.get("items", []):
+            item = Item(**d)
+            if item.state in ("downloading", "queued"):
+                item.state = "queued"
+                self.waiting.append(item)
+            board = self.boards.get(item.chat_id)
+            if board is None:
+                board = self.boards[item.chat_id] = Board(item.chat_id, repost=True)
+                self.live.append(board)
+            item.board = board
+            board.items.append(item)
+            self.items[item.id] = item
+            self.reserved.add(item.path)
+        if self.items:
+            log.info("Restored %s downloads from the previous run", len(self.items))
+
+    def add_history(self, item):
+        history = read_json(self.history_file, [])
+        history.append({"name": item.name, "path": item.path, "size": item.total,
+                        "at": datetime.datetime.now().isoformat(timespec="seconds")})
+        try:
+            write_json(self.history_file, history[-HISTORY_LEN:])
+        except Exception as e:
+            log.warning("Unable to save the history: %s", e)
 
     # --- Status message: one per chat, refreshed periodically (avoids Telegram flood limits) ---
 
     async def refresher(self):
         while True:
             await asyncio.sleep(PROGRESS_EVERY_S)
+            if self.active:
+                self.save()  # Keeps the download positions for resuming
             for board in list(self.live):
                 await self.refresh(board)
                 if board.finished() and board.shown is not None and board is not self.boards.get(board.chat_id):
@@ -216,9 +322,9 @@ class Bot:
                 return
             board.shown = key
 
-    async def send(self, chat_id, text):
+    async def send(self, chat_id, text, **kwargs):
         try:
-            return await self.client.send_message(chat_id, text)
+            return await self.client.send_message(chat_id, text, **kwargs)
         except Exception as e:
             log.warning("Unable to send message (%s): %s", e, text)
 
@@ -236,38 +342,74 @@ class Bot:
             candidate, n = f"{name} ({n}){ext}", n + 1
 
     def pick_name(self, event):
-        """Caption, else a text sent just before, else the current date."""
-        name = ""
-        if event.message.text:
-            log.debug("File name from caption")
-            name = sanitize_filename(event.message.text)
-        else:
+        """Caption, else a text sent just before, else the original file name, else the current date."""
+        name = clean_name(event.message.raw_text)
+        if not name:
             ts, text = self.pending_text.pop(event.sender_id, (0, ""))
             if time.time() - ts <= FILENAME_MSG_WINDOW_S:
-                log.debug("File name from previous message")
-                name = sanitize_filename(text)
+                name = clean_name(text)
+        if not name and event.file and event.file.name:
+            name = clean_name(os.path.splitext(event.file.name)[0])
         return name or datetime.datetime.now().strftime("%Y-%m-%d_%H-%M-%S")
+
+    def rename(self, item, text):
+        name = clean_name(text)
+        if not name:
+            return None
+        ext = os.path.splitext(item.path)[1]
+        old = item.path
+        item.name, item.path = self.unique_path(name, ext)
+        if os.path.exists(old + ".part"):  # A running download keeps writing to it: Linux renames open files fine
+            os.rename(old + ".part", item.path + ".part")
+        self.reserved.discard(old)
+        self.save()
+        return item.name
 
     # --- Scheduling ---
 
     def schedule(self):
         """Starts queued items while there are free slots."""
-        while self.waiting and len(self.active) < self.parallel:
+        while self.waiting and len(self.active) < self.parallel and not self.closing:
             item = self.waiting.pop(0)
             item.state = "downloading"
             self.active[item.id] = asyncio.create_task(self.run_item(item))
+        self.save()
 
     async def run_item(self, item):
         try:
-            await self.download(item)
-            item.state = "done"
+            for attempt in range(len(RETRY_WAITS) + 1):
+                try:
+                    await self.download(item)
+                    break
+                except (asyncio.CancelledError, NoSpace):
+                    raise
+                except FileReferenceExpiredError:
+                    item.message, wait = None, 1  # Fetch the message again to get a fresh reference
+                except FloodWaitError as e:
+                    wait = e.seconds + 1
+                except Exception as e:
+                    log.warning("Download error (try %s): %s: %s", attempt + 1, item.name, e)
+                    if attempt == len(RETRY_WAITS):
+                        raise
+                    wait = RETRY_WAITS[attempt]
+                if attempt == len(RETRY_WAITS):
+                    raise RuntimeError("too many retries")
+                item.note = f"retrying in {wait}s ({attempt + 1}/{len(RETRY_WAITS)})"
+                await asyncio.sleep(wait)
+                item.note = ""
+            item.state, item.note = "done", ""
             self.reserved.discard(item.path)
+            self.add_history(item)
             log.info("Download complete: %s", item.path)
         except asyncio.CancelledError:
-            pass  # Paused, cancelled or preempted: whoever stopped it set the new state
+            item.note = ""  # Paused, cancelled or preempted: whoever stopped it set the new state
         except Exception as e:
-            log.exception("Download failed: %s", item.name)
-            item.state, item.error = "failed", f"{type(e).__name__}: {e}"
+            if isinstance(e, NoSpace):
+                log.warning("Download failed: %s: %s", item.name, e)
+            else:
+                log.exception("Download failed: %s", item.name)
+            item.state, item.note = "failed", ""
+            item.error = str(e) if isinstance(e, NoSpace) else f"{type(e).__name__}: {e}"
         finally:
             self.active.pop(item.id, None)
             self.schedule()
@@ -279,21 +421,67 @@ class Bot:
         if task:
             task.cancel()
             await asyncio.gather(task, return_exceptions=True)
+        self.save()
+
+    def check_space(self, item):
+        others = sum(i.total - i.current for i in self.items.values() if i.state == "downloading" and i is not item)
+        needed = item.total - item.current + others + SPACE_MARGIN
+        free = shutil.disk_usage(self.args.download_folder).free
+        if free < needed:
+            raise NoSpace(f"Not enough space: needs {gb(needed)}, {gb(free)} free")
+
+    def plan_segments(self, total, part):
+        if os.path.exists(part):  # A .part from an older version: continue it as a single segment
+            pos = os.path.getsize(part) // CHUNK * CHUNK
+            return [[0, total, min(pos, total)]]
+        n = max(1, self.args.segments) if total >= SEGMENT_MIN else 1
+        size = math.ceil(total / n / 2**20) * 2**20 or CHUNK
+        return [[s, min(s + size, total), s] for s in range(0, max(total, 1), size)]
 
     async def download(self, item):
-        """Downloads into a .part file, resuming it if it exists, and renames it when complete."""
-        part = item.path + ".part"
-        start = os.path.getsize(part) // RESUME_ALIGN * RESUME_ALIGN if os.path.exists(part) else 0
+        """Downloads into a .part file with several connections, resuming where it stopped."""
+        if item.message is None:
+            item.message = await self.client.get_messages(item.chat_id, ids=item.msg_id)
+            if item.message is None or not item.message.file:
+                raise RuntimeError("the message is no longer available")
         item.total = item.message.file.size or 0
-        item.current = item.resumed_from = start
-        item.started = time.monotonic()
-        log.info("Downloading: %s (from %s)", item.name, mb(start))
-        with open(part, "ab") as f:
-            f.truncate(start)
-            async for chunk in self.client.iter_download(item.message.media, offset=start, file_size=item.total or None):
-                f.write(chunk)
-                item.current += len(chunk)
+        part = item.path + ".part"
+        if not item.segments or not os.path.exists(part):
+            item.segments = self.plan_segments(item.total, part)
+        else:  # Resuming: back off a bit in case the last written data didn't reach the disk
+            for seg in item.segments:
+                seg[2] = max(seg[0], (seg[2] - RESUME_BACKOFF) // CHUNK * CHUNK)
+        self.check_space(item)
+        item.started, item.resumed_from = time.monotonic(), item.current
+        log.info("Downloading: %s (%s segments, from %s)", item.name, len(item.segments), mb(item.current))
+        fd = os.open(part, os.O_RDWR | os.O_CREAT, 0o644)
+        try:
+            try:
+                async with asyncio.TaskGroup() as tg:
+                    for seg in item.segments:
+                        tg.create_task(self.download_segment(item, seg, fd))
+            except BaseExceptionGroup as eg:
+                raise eg.exceptions[0]
+        finally:
+            os.close(fd)
+        if item.total and item.current != item.total:
+            raise RuntimeError(f"incomplete download ({item.current} of {item.total} bytes)")
+        part = item.path + ".part"  # item.path may have changed if renamed meanwhile
+        os.truncate(part, item.total)
         os.replace(part, item.path)
+
+    async def download_segment(self, item, seg, fd):
+        start, end, pos = seg
+        if pos >= end:
+            return
+        chunks = math.ceil((end - pos) / CHUNK)
+        async for chunk in self.client.iter_download(item.message.media, offset=pos, limit=chunks,
+                                                     request_size=CHUNK, file_size=item.total or None):
+            chunk = chunk[:end - seg[2]]
+            os.pwrite(fd, chunk, seg[2])
+            seg[2] += len(chunk)
+            if seg[2] >= end:
+                break
 
     # --- Handlers ---
 
@@ -301,13 +489,23 @@ class Bot:
         if event.sender_id not in self.allowed:
             log.warning("Ignoring message from non-allowed user %s", event.sender_id)
             return
+        chat_id = event.chat_id
 
-        # When forwarding media with a comment, the text may arrive first and the media second
         if event.text and not event.media:
-            self.pending_text[event.sender_id] = (time.time(), event.text)
+            if event.text.startswith("/"):
+                return await self.command(event)
+            item_id, ts = self.renaming.pop(event.sender_id, (None, 0))
+            item = self.items.get(item_id)
+            if item and not item.closed and time.time() - ts <= RENAME_WINDOW_S:
+                name = self.rename(item, event.raw_text)
+                await self.send(chat_id, f"✏️ Renamed to \"{name}\"" if name else "✏️ Invalid name, not renamed")
+                if item.board:
+                    await self.refresh(item.board)
+                return
+            # When forwarding media with a comment, the text may arrive first and the media second
+            self.pending_text[event.sender_id] = (time.time(), event.raw_text)
             return
 
-        chat_id = event.chat_id
         if not (event.video or event.document):
             await self.send(chat_id, "🗙 Unable to manage message, send videos or documents.")
             return
@@ -318,7 +516,7 @@ class Bot:
         if board is None or (board.finished() and board.shown is not None):
             board = self.boards[chat_id] = Board(chat_id)  # New batch; the old message stays as history
             self.live.append(board)
-        item = Item(self.next_id, file_name, file_path, event.message, board)
+        item = Item(self.next_id, file_name, file_path, chat_id, event.message.id, board, event.message)
         self.next_id += 1
         self.items[item.id] = item
         board.items.append(item)
@@ -326,17 +524,38 @@ class Bot:
         self.waiting.append(item)
         self.schedule()
 
+    async def command(self, event):
+        cmd = event.text.split()[0].split("@")[0].lower()
+        chat_id = event.chat_id
+        if cmd == "/status":
+            board = self.boards.get(chat_id)
+            if board is None or (board.finished() and board.shown is not None):
+                return await self.send(chat_id, "Nothing downloading right now.")
+            board.repost = True
+            await self.refresh(board)
+        elif cmd == "/space":
+            u = shutil.disk_usage(self.args.download_folder)
+            await self.send(chat_id, f"💾 {gb(u.free)} free of {gb(u.total)} ({u.used / u.total * 100:.0f}% used)")
+        elif cmd == "/history":
+            history = read_json(self.history_file, [])[-15:]
+            lines = [f"{h['at'][5:16].replace('T', ' ')} · {html.escape(h['name'])} · {mb(h['size'])}"
+                     for h in reversed(history)]
+            await self.send(chat_id, "<b>Last downloads</b>\n" + "\n".join(lines) if lines else "No downloads yet.",
+                            parse_mode="html")
+        else:
+            await self.send(chat_id, HELP)
+
     async def on_button(self, event):
         if event.sender_id not in self.allowed:
             return await event.answer("Not allowed")
         action, _, arg = event.data.decode().partition(":")
-        note = await self.apply(action, int(arg))
+        note = await self.apply(action, int(arg), event)
         await event.answer(note or "")
         for board in list(self.live):
             if board.msg is not None and board.msg.id == event.message_id:
                 await self.refresh(board)
 
-    async def apply(self, action, arg):
+    async def apply(self, action, arg, event=None):
         """Runs a button action; returns a short note for the user, if any."""
         if action == "par":
             self.parallel = max(1, min(MAX_PARALLEL, self.parallel + arg))
@@ -348,6 +567,7 @@ class Bot:
         if action == "up" and item.state == "queued":
             self.waiting.remove(item)
             self.waiting.insert(0, item)
+            self.save()
         elif action == "now" and item.state == "queued":
             self.waiting.remove(item)
             self.waiting.insert(0, item)
@@ -364,13 +584,18 @@ class Bot:
             item.state, item.error = "queued", ""
             self.waiting.append(item)
             self.schedule()
-        elif action == "cancel" and not item.state in ("done", "cancelled"):
+        elif action == "rename" and not item.closed and event is not None:
+            self.renaming[event.sender_id] = (item.id, time.time())
+            await self.send(event.chat_id, f"✏️ Send the new name for \"{item.name}\"")
+            return "Send the new name"
+        elif action == "cancel" and item.state not in ("done", "cancelled"):
             if item in self.waiting:
                 self.waiting.remove(item)
             await self.stop(item, "cancelled")
             if os.path.exists(item.path + ".part"):
                 os.remove(item.path + ".part")
             self.reserved.discard(item.path)
+            self.save()
             return "Cancelled"
         return None
 
@@ -380,14 +605,18 @@ class Bot:
         await self.client.start(bot_token=self.args.bot_token)
         self.client.add_event_handler(self.on_message, events.NewMessage(incoming=True))
         self.client.add_event_handler(self.on_button, events.CallbackQuery())
+        self.restore()
+        self.schedule()
         refresher = asyncio.create_task(self.refresher())
         log.info("Listening for videos (%s parallel downloads)...", self.parallel)
         try:
             await self.client.run_until_disconnected()
         finally:
+            self.closing = True
             refresher.cancel()
             for task in self.active.values():
                 task.cancel()
+            self.save()
 
 
 async def amain(args):
@@ -399,6 +628,7 @@ def main():
     args = parse_args()
     level = [logging.WARNING, logging.INFO, logging.DEBUG][min(args.verbose, 2)]
     logging.basicConfig(format="%(asctime)s - %(levelname)s - %(message)s", level=level)
+    logging.getLogger("telethon").setLevel(max(level, logging.WARNING))
     os.makedirs(args.download_folder, exist_ok=True)
     os.makedirs(args.session_folder, exist_ok=True)
     asyncio.run(amain(args))
