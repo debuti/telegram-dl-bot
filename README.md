@@ -48,11 +48,23 @@ TELEGRAM_BOT_API_ID=your_api_id
 TELEGRAM_BOT_API_HASH=your_api_hash
 TELEGRAM_BOT_TOKEN=your_bot_token
 
+# Comma-separated Telegram user IDs allowed to use the bot (empty = nobody)
+TELEGRAM_BOT_ALLOWED_USERS=123456789
+
 # Default download folder
 TELEGRAM_BOT_DL_FOLDER=/path/to/downloads
 ```
 
 Alternatively, you can set the environment variables manually or through the command line.
+
+Only the users listed in `TELEGRAM_BOT_ALLOWED_USERS` can use the bot; messages from anyone else are ignored and their ID is logged (handy to find your own ID).
+
+## Behaviour
+
+- The file name is the media caption, or a text sent up to 5 s before the media, or the current date.
+- Existing files are never overwritten: `name (1).mp4`, `name (2).mp4`...
+- Files are downloaded as `name.ext.part` and renamed when complete.
+- A failed download is reported and the queue goes on with the next one.
 
 ## Running the Bot
 
@@ -66,18 +78,16 @@ To get an up-to-date list of options run the script with the `-h` flag.
 
 ## Running on docker
 ```
-# First build the image
-docker build -t telegram-dl-bot /path/to/telegram-dl-bot
-
-# Then run it via compose (make sure to have the .env file next to the yaml)
-docker compose -f /path/to/telegram-dl-bot/docker_compose.yml up -d
+# Copy .env.sample to .env (next to docker-compose.yml) and fill it in, then
+docker compose up -d --build
 ```
+The Telegram session is kept in `./data`, so rebuilding the image doesn't log the bot out.
 
 ## Launch on boot
 
 1. Copy the `telegram-dl-bot.service` file to `/etc/systemd/system`
 2. Update the placeholders
-   a. Replace /path/to/api.py with the actual path to your script.
+   a. Replace /path/to/bot.py with the actual path to your script.
    b. Replace /path/to/ with the working directory where your script is located.
    c. Replace /path/to/.env with the full path of your .env file.
    d. Replace your_user with the Linux user that should run the script.

@@ -1,13 +1,16 @@
 name: telegram-dl-bot
 
 services:
-  wireguard:
+  telegram-dl-bot:
+    build: .
     image: telegram-dl-bot
     container_name: telegram-dl-bot
     environment:
       - TELEGRAM_BOT_API_ID=${TELEGRAM_BOT_API_ID}
       - TELEGRAM_BOT_API_HASH=${TELEGRAM_BOT_API_HASH}
       - TELEGRAM_BOT_TOKEN=${TELEGRAM_BOT_TOKEN}
+      - TELEGRAM_BOT_ALLOWED_USERS=${TELEGRAM_BOT_ALLOWED_USERS}
     volumes:
       - ${TELEGRAM_BOT_DL_FOLDER}:/download
+      - ./data:/data
     restart: unless-stopped

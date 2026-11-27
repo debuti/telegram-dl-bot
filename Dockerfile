@@ -1,16 +1,12 @@
-FROM python:3.12
-
-RUN apt update \
- && apt install \
-      git \
-      ca-certificates
-
-RUN git clone https://github.com/debuti/telegram-dl-bot.git /app \
- && python3 -m pip install telethon
+FROM python:3.12-slim
 
 WORKDIR /app
+COPY requirements.txt .
+RUN pip install --no-cache-dir -r requirements.txt
+COPY bot.py .
 
-RUN chmod +x /app/bot.py
+ENV TELEGRAM_BOT_DL_FOLDER=/download \
+    TELEGRAM_BOT_SESSION_FOLDER=/data \
+    PYTHONUNBUFFERED=1
 
-ENTRYPOINT python3 ./bot.py \
-             --download-folder /download 
+ENTRYPOINT ["python3", "./bot.py", "-v"]
