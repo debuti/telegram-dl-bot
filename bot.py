@@ -4,19 +4,24 @@
 import argparse
 import asyncio
 import datetime
+import html
 import logging
 import mimetypes
 import os
 import re
 import time
+from dataclasses import dataclass, field
 
 from telethon import TelegramClient, events
+from telethon.errors import MessageIdInvalidError, MessageNotModifiedError
 from telethon.tl.types import DocumentAttributeFilename
 
 SESSION_NAME = "telegram-dl-bot"
-PROGRESS_EVERY_S = 5       # Min seconds between progress edits (avoids Telegram flood limits)
+PROGRESS_EVERY_S = 4       # Seconds between status message updates (avoids Telegram flood limits)
 FILENAME_MSG_WINDOW_S = 5  # A text sent this close before a media is used as its file name
 MAX_NAME_LEN = 100
+MAX_MSG_LEN = 4000          # Telegram allows 4096 characters per message
+BAR_WIDTH = 12
 
 log = logging.getLogger("telegram-dl-bot")
 
@@ -31,6 +36,8 @@ def parse_args():
     p.add_argument("--session-folder", default=env("TELEGRAM_BOT_SESSION_FOLDER", "."), help="Folder for the Telegram session file (default: from env or .)")
     p.add_argument("--allowed-users", default=env("TELEGRAM_BOT_ALLOWED_USERS", ""),
                    help="Comma-separated Telegram user IDs allowed to use the bot (default: from env). Empty = nobody.")
+    p.add_argument("--parallel", type=int, default=int(env("TELEGRAM_BOT_PARALLEL", 3)),
+                   help="Number of simultaneous downloads (default: from env or 3)")
     p.add_argument("-v", "--verbose", action="count", default=0, help="Increase verbosity (-v info, -vv debug)")
     return p.parse_args()
 
@@ -58,7 +65,62 @@ def get_file_extension(message):
 
 
 def mb(n):
-    return f"{n / 1024 / 1024:.2f} MB"
+    return f"{n / 2**20:.1f} MB"
+
+
+@dataclass
+class Item:
+    name: str
+    path: str
+    state: str = "queued"  # queued | downloading | done | failed
+    current: int = 0
+    total: int = 0
+    started: float = 0.0
+    error: str = ""
+
+
+def bar(fraction, width=BAR_WIDTH):
+    filled = round(max(0.0, min(1.0, fraction)) * width)
+    return "▰" * filled + "▱" * (width - filled)
+
+
+@dataclass
+class Board:
+    """The single status message of a chat, listing every download of the current batch."""
+    chat_id: int
+    items: list = field(default_factory=list)
+    msg: object = None
+    shown: str = ""        # Text currently shown in Telegram
+    repost: bool = False   # Send it again so it stays at the bottom of the chat
+
+    def finished(self):
+        return all(i.state in ("done", "failed") for i in self.items)
+
+    def render(self):
+        done = sum(i.state == "done" for i in self.items)
+        failed = sum(i.state == "failed" for i in self.items)
+        head = "✅ Downloads finished" if self.finished() else "📥 Downloads"
+        head += f" ({done}/{len(self.items)}" + (f", {failed} failed)" if failed else ")")
+        lines = []
+        for i in self.items:
+            name = html.escape(i.name)
+            if i.state == "downloading":
+                frac = i.current / i.total if i.total else 0
+                speed = i.current / max(time.monotonic() - i.started, 1e-6)
+                lines.append(f"⬇ <b>{name}</b>\n<code>{bar(frac)}</code> {int(frac * 100)}% · "
+                             f"{i.current / 2**20:.0f}/{mb(i.total)} · {mb(speed)}/s")
+            elif i.state == "queued":
+                lines.append(f"⏳ {name}")
+            elif i.state == "done":
+                lines.append(f"✅ {name}")
+            else:
+                lines.append(f"❌ {name}: {html.escape(i.error)}")
+        text = "\n".join([f"<b>{head}</b>", *lines])
+        if len(text) > MAX_MSG_LEN:  # Too many files: collapse the finished ones
+            pending = [l for l, i in zip(lines, self.items) if i.state in ("queued", "downloading")]
+            failed_l = [l for l, i in zip(lines, self.items) if i.state == "failed"]
+            text = "\n".join([f"<b>{head}</b>", *failed_l, *pending, f"✅ {done} done"])[:MAX_MSG_LEN]
+        return text
 
 
 class Bot:
@@ -70,39 +132,45 @@ class Bot:
         self.queue = asyncio.Queue()
         self.pending_text = {}  # {user_id: (timestamp, text)}
         self.reserved = set()   # Paths queued but not finished yet
+        self.boards = {}        # {chat_id: Board}
 
-    # --- Messaging helpers: a failed status message must never break a download ---
+    # --- Status message: one per chat, refreshed periodically (avoids Telegram flood limits) ---
+
+    async def refresher(self):
+        while True:
+            await asyncio.sleep(PROGRESS_EVERY_S)
+            for board in list(self.boards.values()):
+                try:
+                    await self.refresh(board)
+                except Exception as e:  # Never let the status message break the bot; retried next tick
+                    log.debug("Unable to update status of chat %s: %s", board.chat_id, e)
+
+    async def refresh(self, board):
+        text = board.render()
+        if board.repost or board.msg is None:
+            old = board.msg
+            board.msg = await self.client.send_message(board.chat_id, text, parse_mode="html")
+            board.shown, board.repost = text, False
+            if old is not None:
+                try:
+                    await self.client.delete_messages(board.chat_id, old.id)
+                except Exception as e:
+                    log.debug("Unable to delete old status: %s", e)
+        elif text != board.shown:
+            try:
+                await self.client.edit_message(board.chat_id, board.msg.id, text, parse_mode="html")
+            except MessageNotModifiedError:
+                pass
+            except MessageIdInvalidError:  # The user deleted it: send a new one next tick
+                board.msg = None
+                return
+            board.shown = text
 
     async def send(self, chat_id, text):
         try:
             return await self.client.send_message(chat_id, text)
         except Exception as e:
             log.warning("Unable to send message (%s): %s", e, text)
-
-    async def edit(self, chat_id, msg, text):
-        if msg is None:
-            return await self.send(chat_id, text)
-        try:
-            await self.client.edit_message(chat_id, msg.id, text)
-        except Exception as e:
-            log.debug("Unable to edit message (%s): %s", e, text)
-        return msg
-
-    async def notify(self, chat_id, msg, text, tries=6):
-        """For important messages (done/failed): retry with capped backoff, without blocking the bot."""
-        wait = 1
-        for _ in range(tries):
-            try:
-                if msg is None:
-                    await self.client.send_message(chat_id, text)
-                else:
-                    await self.client.edit_message(chat_id, msg.id, text)
-                return
-            except Exception as e:
-                log.debug("Unable to notify (%s), retrying in %ss", e, wait)
-                await asyncio.sleep(wait)
-                wait = min(wait * 2, 60)
-        log.warning("Gave up notifying: %s", text)
 
     # --- File names ---
 
@@ -148,63 +216,61 @@ class Bot:
             return
 
         file_name, file_path = self.unique_path(self.pick_name(event), get_file_extension(event.message))
-        body = f"📥 Queued \"{file_name}\" for download."
-        log.info(body)
-        msg = await self.send(chat_id, body)
-        await self.queue.put((event, chat_id, file_name, file_path, msg))
+        log.info("Queued: %s", file_name)
+        board = self.boards.get(chat_id)
+        if board is None or (board.finished() and board.shown == board.render()):
+            board = self.boards[chat_id] = Board(chat_id)  # New batch; the old message stays as history
+        item = Item(file_name, file_path)
+        board.items.append(item)
+        board.repost = True
+        await self.queue.put((event, item))
 
     async def worker(self):
-        """Processes downloads one by one; a failed download never stops the queue."""
+        """Takes downloads from the queue; a failed download never stops the queue."""
         while True:
-            event, chat_id, file_name, file_path, msg = await self.queue.get()
+            event, item = await self.queue.get()
             try:
-                await self.download(event, chat_id, file_name, file_path, msg)
+                await self.download(event, item)
+                item.state = "done"
+                log.info("Download complete: %s", item.path)
             except Exception as e:
-                log.exception("Download failed: %s", file_name)
-                await self.notify(chat_id, msg, f"❌ Download failed: \"{file_name}\" ({type(e).__name__}: {e})")
+                log.exception("Download failed: %s", item.name)
+                item.state, item.error = "failed", f"{type(e).__name__}: {e}"
             finally:
-                self.reserved.discard(file_path)
+                self.reserved.discard(item.path)
                 self.queue.task_done()
 
-    async def download(self, event, chat_id, file_name, file_path, msg):
-        log.info("Downloading: %s", file_name)
-        msg = await self.edit(chat_id, msg, f"⬇ Downloading: \"{file_name}\"...")
-        last = 0
+    async def download(self, event, item):
+        log.info("Downloading: %s", item.name)
+        item.state, item.started = "downloading", time.monotonic()
+        item.total = getattr(event.file, "size", 0) or 0
 
-        async def progress(current, total):
-            nonlocal last
-            now = time.monotonic()
-            if not total or now - last < PROGRESS_EVERY_S:
-                return
-            last = now
-            await self.edit(chat_id, msg, f"⬇ Downloading: \"{file_name}\"... "
-                                          f"{int(current / total * 100)}% ({mb(current)} / {mb(total)})")
+        def progress(current, total):
+            item.current, item.total = current, total
 
         # Download to a .part file so incomplete downloads are never mistaken for finished ones
-        part = file_path + ".part"
+        part = item.path + ".part"
         try:
             await event.download_media(file=part, progress_callback=progress)
-            os.replace(part, file_path)
+            os.replace(part, item.path)
         except BaseException:
             if os.path.exists(part):
                 os.remove(part)
             raise
-
-        body = f"✅ Download complete: `{file_path}`"
-        log.info(body)
-        await self.notify(chat_id, msg, body)
 
     async def run(self):
         if not self.allowed:
             log.warning("No allowed users configured (TELEGRAM_BOT_ALLOWED_USERS): the bot will ignore everyone")
         await self.client.start(bot_token=self.args.bot_token)
         self.client.add_event_handler(self.on_message, events.NewMessage(incoming=True))
-        worker = asyncio.create_task(self.worker())
-        log.info("Listening for videos...")
+        tasks = [asyncio.create_task(self.worker()) for _ in range(max(1, self.args.parallel))]
+        tasks.append(asyncio.create_task(self.refresher()))
+        log.info("Listening for videos (%s parallel downloads)...", len(tasks) - 1)
         try:
             await self.client.run_until_disconnected()
         finally:
-            worker.cancel()
+            for t in tasks:
+                t.cancel()
 
 
 async def amain(args):

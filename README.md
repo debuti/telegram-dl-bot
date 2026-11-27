@@ -51,6 +51,9 @@ TELEGRAM_BOT_TOKEN=your_bot_token
 # Comma-separated Telegram user IDs allowed to use the bot (empty = nobody)
 TELEGRAM_BOT_ALLOWED_USERS=123456789
 
+# Number of simultaneous downloads
+TELEGRAM_BOT_PARALLEL=3
+
 # Default download folder
 TELEGRAM_BOT_DL_FOLDER=/path/to/downloads
 ```
@@ -64,7 +67,9 @@ Only the users listed in `TELEGRAM_BOT_ALLOWED_USERS` can use the bot; messages 
 - The file name is the media caption, or a text sent up to 5 s before the media, or the current date.
 - Existing files are never overwritten: `name (1).mp4`, `name (2).mp4`...
 - Files are downloaded as `name.ext.part` and renamed when complete.
-- A failed download is reported and the queue goes on with the next one.
+- Up to `TELEGRAM_BOT_PARALLEL` files (3 by default) download at the same time; the rest wait in the queue.
+- A single status message per chat shows every file of the batch with a progress bar, percentage and speed. It moves to the bottom of the chat when new files arrive.
+- A failed download is shown as failed and the queue goes on with the next one.
 
 ## Running the Bot
 
