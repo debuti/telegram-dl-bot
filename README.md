@@ -102,10 +102,14 @@ Don't forget to source your `.env` file
 To get an up-to-date list of options run the script with the `-h` flag.
 
 ## Running on docker
+On this server it's deployed through appd, as project `app-telegram-dl-bot`:
 ```
-# Copy .env.sample to .env (next to docker-compose.yml) and fill it in, then
-docker compose up -d --build
+# Copy .env.sample to .env (next to compose.yaml) and fill it in, then
+app check    # validate compose.yaml
+app deploy   # build and (re)start
 ```
+Elsewhere, `docker compose up -d --build` works with the same compose.yaml.
+Limits: 1 CPU, 512 MB. `TELEGRAM_BOT_BROWSE_ROOT` must be /media/hd_media or inside it.
 The Telegram session is kept in `./data`, so rebuilding the image doesn't log the bot out.
 
 ## Launch on boot

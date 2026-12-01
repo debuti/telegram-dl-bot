@@ -59,5 +59,5 @@ refresco sin verificar aún).
 - Aviso al terminar todo con resumen (n archivos, tamaño, tiempo, velocidad media).
 - Comprobar que el archivo no está ya en disco/historial antes de bajarlo (por nombre+tamaño).
 - `/history` con búsqueda y botón para volver a bajar o borrar.
-- Healthcheck en docker-compose y aviso por chat si el bot se reinicia con trabajo pendiente.
+- Healthcheck en compose.yaml y aviso por chat si el bot se reinicia con trabajo pendiente.
 - Multiusuario con carpeta por usuario (ahora solo hay un usuario permitido).

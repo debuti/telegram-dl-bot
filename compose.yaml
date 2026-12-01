@@ -1,10 +1,6 @@
-name: telegram-dl-bot
-
 services:
   telegram-dl-bot:
     build: .
-    image: telegram-dl-bot
-    container_name: telegram-dl-bot
     environment:
       - TELEGRAM_BOT_API_ID=${TELEGRAM_BOT_API_ID}
       - TELEGRAM_BOT_API_HASH=${TELEGRAM_BOT_API_HASH}
@@ -27,3 +23,10 @@ services:
     extra_hosts:
       - host.docker.internal:host-gateway
     restart: unless-stopped
+    deploy:
+      resources:
+        limits:
+          # Downloads are streamed to disk (512 KB chunks, cryptg for AES):
+          # ~3 parallel x 4 segments fit easily in this
+          cpus: "1.0"
+          memory: 512m
